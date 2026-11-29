@@ -1,0 +1,13 @@
+Host travelmemory-web
+    HostName WEB_PUBLIC_IP
+    User ubuntu
+    IdentityFile ~/.ssh/travelmemory_ed25519
+    IdentitiesOnly yes
+
+Host travelmemory-db
+    HostName DATABASE_PRIVATE_IP
+    User ubuntu
+    IdentityFile ~/.ssh/travelmemory_ed25519
+    IdentitiesOnly yes
+    ProxyJump travelmemory-web
+

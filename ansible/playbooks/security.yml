@@ -1,0 +1,203 @@
+
+---
+- name: Harden TravelMemory EC2 instances
+  hosts: all
+  become: true
+  gather_facts: true
+  serial: 1
+  any_errors_fatal: true
+
+  tasks:
+    - name: Validate required security variables
+      ansible.builtin.assert:
+        that:
+          - admin_ssh_cidr is defined
+          - admin_ssh_cidr is match('^[0-9.]+/32$')
+          - web_private_ip is defined
+
+    - name: Install UFW firewall
+      ansible.builtin.apt:
+        name: ufw
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Allow administrator SSH on web server
+      community.general.ufw:
+        rule: allow
+        proto: tcp
+        port: "22"
+        from_ip: "{{ admin_ssh_cidr }}"
+      when: "'web' in group_names"
+
+    - name: Allow public HTTP on web server
+      community.general.ufw:
+        rule: allow
+        proto: tcp
+        port: "80"
+      when: "'web' in group_names"
+
+    - name: Allow SSH from web server to database
+      community.general.ufw:
+        rule: allow
+        proto: tcp
+        port: "22"
+        from_ip: "{{ web_private_ip }}"
+      when: "'database' in group_names"
+
+    - name: Allow MongoDB from web server only
+      community.general.ufw:
+        rule: allow
+        proto: tcp
+        port: "27017"
+        from_ip: "{{ web_private_ip }}"
+      when: "'database' in group_names"
+
+    - name: Configure default outgoing firewall policy
+      community.general.ufw:
+        direction: outgoing
+        policy: allow
+
+    - name: Configure default incoming firewall policy
+      community.general.ufw:
+        direction: incoming
+        policy: deny
+
+    - name: Enable UFW firewall
+      community.general.ufw:
+        state: enabled
+
+    - name: Reset SSH connection after firewall changes
+      ansible.builtin.meta: reset_connection
+
+    - name: Verify SSH connectivity after firewall changes
+      ansible.builtin.wait_for_connection:
+        timeout: 30
+
+    - name: Create hardened SSH daemon configuration
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/00-travelmemory-hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+        content: |
+          PermitRootLogin no
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PubkeyAuthentication yes
+          PermitEmptyPasswords no
+          MaxAuthTries 3
+          X11Forwarding no
+          AllowAgentForwarding no
+      register: ssh_hardening
+      notify: Reload SSH
+
+    - name: Validate SSH daemon configuration
+      ansible.builtin.command:
+        cmd: /usr/sbin/sshd -t
+      changed_when: false
+
+    - name: Read effective SSH daemon settings
+      ansible.builtin.command:
+        cmd: /usr/sbin/sshd -T
+      register: ssh_effective
+      changed_when: false
+
+    - name: Verify effective SSH security settings
+      ansible.builtin.assert:
+        that:
+          - "'permitrootlogin no' in ssh_effective.stdout_lines"
+          - "'passwordauthentication no' in ssh_effective.stdout_lines"
+          - "'kbdinteractiveauthentication no' in ssh_effective.stdout_lines"
+          - "'pubkeyauthentication yes' in ssh_effective.stdout_lines"
+          - "'permitemptypasswords no' in ssh_effective.stdout_lines"
+          - "'maxauthtries 3' in ssh_effective.stdout_lines"
+          - "'x11forwarding no' in ssh_effective.stdout_lines"
+          - "'allowagentforwarding no' in ssh_effective.stdout_lines"
+
+    - name: Apply pending SSH configuration changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Reset SSH connection after hardening
+      ansible.builtin.meta: reset_connection
+
+    - name: Verify hardened SSH connectivity
+      ansible.builtin.wait_for_connection:
+        timeout: 30
+
+    - name: Verify firewall status
+      ansible.builtin.command:
+        cmd: ufw status verbose
+      register: firewall_status
+      changed_when: false
+
+    - name: Assert firewall is active
+      ansible.builtin.assert:
+        that:
+          - "'Status: active' in firewall_status.stdout"
+
+    - name: Display security verification
+      ansible.builtin.debug:
+        msg:
+          - "UFW firewall enabled"
+          - "Default inbound traffic denied"
+          - "SSH password authentication disabled"
+          - "SSH root login disabled"
+          - "SSH public key authentication enabled"
+          - "SSH connectivity verified after hardening"
+
+  handlers:
+    - name: Reload SSH
+      ansible.builtin.systemd:
+        name: ssh
+        state: reloaded
+
+
+- name: Verify application after security hardening
+  hosts: web
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Verify database port remains accessible
+      ansible.builtin.wait_for:
+        host: "{{ mongo_host }}"
+        port: 27017
+        timeout: 30
+
+    - name: Verify backend service is running
+      ansible.builtin.command:
+        cmd: systemctl is-active travelmemory-backend
+      changed_when: false
+
+    - name: Verify Nginx service is running
+      ansible.builtin.command:
+        cmd: systemctl is-active nginx
+      changed_when: false
+
+    - name: Verify React frontend remains accessible
+      ansible.builtin.uri:
+        url: http://127.0.0.1/
+        status_code: 200
+
+    - name: Verify backend and database health
+      ansible.builtin.uri:
+        url: http://127.0.0.1/api/health
+        status_code: 200
+        return_content: true
+      register: app_health
+
+    - name: Assert application remains healthy
+      ansible.builtin.assert:
+        that:
+          - app_health.json.status == "ok"
+          - app_health.json.db == "connected"
+
+    - name: Display final application security verification
+      ansible.builtin.debug:
+        msg:
+          - "Web and database security hardening completed"
+          - "Frontend remains accessible"
+          - "Backend service remains operational"
+          - "MongoDB connection remains healthy"

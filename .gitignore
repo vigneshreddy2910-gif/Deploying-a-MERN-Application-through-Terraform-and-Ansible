@@ -1,0 +1,51 @@
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+*.tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# SSH keys
+*.pem
+*.key
+terraform/keys/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Ansible
+*.retry
+ansible/inventory.ini
+ansible/vault_password.txt
+ansible/group_vars/all/secrets.yml
+
+# Dependencies
+node_modules/
+__pycache__/
+.venv/
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Local Ansible secrets and SSH configuration
+ansible/mongodb.vault.yml
+ansible/ssh_config
+.vault_pass
+vault_password.txt
+
+# Local deployment outputs
+documentation/terraform-outputs.txt
+
+# Backup archives
+*.archive.gz
+uploads.tar.gz

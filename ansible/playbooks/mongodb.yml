@@ -1,0 +1,242 @@
+
+---
+- name: Install and securely configure MongoDB
+  hosts: database
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - "{{ lookup('env', 'HOME') }}/.config/travelmemory/mongodb.vault.yml"
+
+  tasks:
+    - name: Install required dependencies
+      ansible.builtin.apt:
+        name:
+          - curl
+          - gnupg
+          - ca-certificates
+          - python3-apt
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Download MongoDB signing key
+      ansible.builtin.get_url:
+        url: https://pgp.mongodb.com/server-8.0.asc
+        dest: /tmp/mongodb-server-8.0.asc
+        mode: "0644"
+
+    - name: Convert MongoDB signing key
+      ansible.builtin.command:
+        cmd: >-
+          gpg --batch --yes --dearmor
+          -o /usr/share/keyrings/mongodb-server-8.0.gpg
+          /tmp/mongodb-server-8.0.asc
+        creates: /usr/share/keyrings/mongodb-server-8.0.gpg
+
+    - name: Add MongoDB official APT repository
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [arch=amd64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg]
+          https://repo.mongodb.org/apt/ubuntu
+          noble/mongodb-org/8.0 multiverse
+        filename: mongodb-org-8.0
+        state: present
+        update_cache: true
+
+    - name: Install MongoDB
+      ansible.builtin.apt:
+        name: mongodb-org
+        state: present
+
+    - name: Configure MongoDB
+      ansible.builtin.copy:
+        dest: /etc/mongod.conf
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+        content: |
+          storage:
+            dbPath: /var/lib/mongodb
+
+          systemLog:
+            destination: file
+            logAppend: true
+            path: /var/log/mongodb/mongod.log
+
+          net:
+            port: 27017
+            bindIp: 127.0.0.1,{{ ansible_default_ipv4.address }}
+
+          security:
+            authorization: enabled
+      notify: Restart MongoDB
+
+    - name: Enable and start MongoDB
+      ansible.builtin.systemd:
+        name: mongod
+        enabled: true
+        state: started
+
+    - name: Apply pending configuration changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for MongoDB to become available
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 27017
+        timeout: 60
+
+    - name: Check existing administrator authentication
+      ansible.builtin.command:
+        argv:
+          - mongosh
+          - --quiet
+          - --norc
+          - --host
+          - 127.0.0.1
+          - --eval
+          - |
+            const admin = db.getSiblingDB("admin");
+            admin.auth("mongo_admin", process.env.MONGO_ADMIN_PASSWORD);
+            if (!admin.getUser("mongo_admin")) quit(1);
+      environment:
+        MONGO_ADMIN_PASSWORD: "{{ mongo_admin_password }}"
+      register: mongo_admin_check
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Create initial MongoDB administrator
+      ansible.builtin.command:
+        argv:
+          - mongosh
+          - --quiet
+          - --norc
+          - --host
+          - 127.0.0.1
+          - --eval
+          - |
+            db.getSiblingDB("admin").createUser({
+              user: "mongo_admin",
+              pwd: process.env.MONGO_ADMIN_PASSWORD,
+              roles: [
+                { role: "userAdminAnyDatabase", db: "admin" }
+              ]
+            });
+      environment:
+        MONGO_ADMIN_PASSWORD: "{{ mongo_admin_password }}"
+      when: mongo_admin_check.rc != 0
+      no_log: true
+
+    - name: Create restricted TravelMemory application user
+      ansible.builtin.command:
+        argv:
+          - mongosh
+          - --quiet
+          - --norc
+          - --host
+          - 127.0.0.1
+          - --eval
+          - |
+            const admin = db.getSiblingDB("admin");
+            admin.auth("mongo_admin", process.env.MONGO_ADMIN_PASSWORD);
+            const app = db.getSiblingDB("travelmemory");
+
+            if (!app.getUser("travelmemory_user")) {
+              app.createUser({
+                user: "travelmemory_user",
+                pwd: process.env.MONGO_APP_PASSWORD,
+                roles: [
+                  { role: "readWrite", db: "travelmemory" }
+                ]
+              });
+              print("USER_CREATED");
+            } else {
+              print("USER_EXISTS");
+            }
+      environment:
+        MONGO_ADMIN_PASSWORD: "{{ mongo_admin_password }}"
+        MONGO_APP_PASSWORD: "{{ mongo_app_password }}"
+      register: mongo_app_user
+      changed_when: "'USER_CREATED' in mongo_app_user.stdout"
+      no_log: true
+
+    - name: Verify application user read and write access
+      ansible.builtin.command:
+        argv:
+          - mongosh
+          - --quiet
+          - --norc
+          - --host
+          - 127.0.0.1
+          - --eval
+          - |
+            const app = db.getSiblingDB("travelmemory");
+            app.auth("travelmemory_user", process.env.MONGO_APP_PASSWORD);
+
+            const result = app.deployment_checks.updateOne(
+              { _id: "ansible-verification" },
+              { $setOnInsert: { status: "success", managedBy: "Ansible" } },
+              { upsert: true }
+            );
+
+            if (!result.acknowledged) quit(1);
+            if (!app.deployment_checks.findOne(
+              { _id: "ansible-verification" }
+            )) quit(1);
+
+            print(result.upsertedCount === 1
+              ? "DOCUMENT_CREATED" : "DOCUMENT_EXISTS");
+      environment:
+        MONGO_APP_PASSWORD: "{{ mongo_app_password }}"
+      register: mongo_write_check
+      changed_when: "'DOCUMENT_CREATED' in mongo_write_check.stdout"
+      no_log: true
+
+    - name: Verify unauthenticated database reads are blocked
+      ansible.builtin.command:
+        argv:
+          - mongosh
+          - --quiet
+          - --norc
+          - --host
+          - 127.0.0.1
+          - --eval
+          - |
+            let denied = false;
+            try {
+              db.getSiblingDB("travelmemory")
+                .deployment_checks.findOne();
+            } catch (error) {
+              if (error.code !== 13) throw error;
+              denied = true;
+            }
+            if (!denied) quit(1);
+            print("UNAUTHENTICATED_ACCESS_BLOCKED");
+      changed_when: false
+
+    - name: Verify MongoDB port from web server
+      ansible.builtin.wait_for:
+        host: "{{ ansible_default_ipv4.address }}"
+        port: 27017
+        timeout: 30
+      delegate_to: "{{ groups['web'][0] }}"
+      become: false
+
+    - name: Display successful database verification
+      ansible.builtin.debug:
+        msg:
+          - "MongoDB installation successful"
+          - "MongoDB service is running"
+          - "Database authentication enabled"
+          - "Application user read/write access verified"
+          - "Unauthenticated database reads blocked"
+          - "MongoDB port reachable from web server"
+
+  handlers:
+    - name: Restart MongoDB
+      ansible.builtin.systemd:
+        name: mongod
+        state: restarted

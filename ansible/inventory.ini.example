@@ -1,0 +1,16 @@
+[web]
+travelmemory-web
+
+[database]
+travelmemory-db
+
+[all:vars]
+ansible_user=ubuntu
+ansible_connection=ssh
+ansible_python_interpreter=/usr/bin/python3
+ansible_ssh_common_args='-F ~/.ssh/travelmemory_config'
+
+mongo_host=DATABASE_PRIVATE_IP
+travelmemory_public_origin=http://WEB_PUBLIC_IP
+web_private_ip=WEB_PRIVATE_IP
+admin_ssh_cidr=YOUR_PUBLIC_IPV4/32

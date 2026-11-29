@@ -1,0 +1,240 @@
+
+---
+- name: Deploy TravelMemory React frontend and Nginx
+  hosts: web
+  become: true
+  gather_facts: true
+
+  vars:
+    app_dir: /opt/travelmemory
+    app_revision: dea21e3390cf6b957d4549de87c0e6ad4bdd7539
+    frontend_dir: /opt/travelmemory/frontend
+    frontend_build_dir: /opt/travelmemory/frontend/build
+    frontend_api_url: /api
+    backend_port: 3001
+    frontend_build_stamp: "{{ frontend_dir }}/node_modules/.built-{{ app_revision }}-{{ frontend_api_url | hash('sha256') }}"
+
+  tasks:
+    - name: Verify deployed application revision
+      ansible.builtin.command:
+        cmd: git rev-parse HEAD
+        chdir: "{{ app_dir }}"
+      become: false
+      register: deployed_revision
+      changed_when: false
+
+    - name: Assert expected application revision
+      ansible.builtin.assert:
+        that:
+          - deployed_revision.stdout == app_revision
+
+    - name: Verify frontend dependency lock file
+      ansible.builtin.stat:
+        path: "{{ frontend_dir }}/package-lock.json"
+      register: frontend_lockfile
+
+    - name: Assert frontend lock file exists
+      ansible.builtin.assert:
+        that:
+          - frontend_lockfile.stat.exists
+
+    - name: Install locked frontend dependencies
+      ansible.builtin.command:
+        cmd: npm ci --include=dev --no-audit --no-fund
+        chdir: "{{ frontend_dir }}"
+        creates: "{{ frontend_dir }}/node_modules/.installed-{{ app_revision }}"
+      become: false
+      register: frontend_dependencies
+
+    - name: Record successful frontend dependency installation
+      ansible.builtin.file:
+        path: "{{ frontend_dir }}/node_modules/.installed-{{ app_revision }}"
+        state: touch
+        mode: "0644"
+      become: false
+      when: frontend_dependencies.changed
+
+    - name: Configure frontend production API URL
+      ansible.builtin.copy:
+        dest: "{{ frontend_dir }}/.env.production.local"
+        owner: ubuntu
+        group: ubuntu
+        mode: "0644"
+        content: |
+          REACT_APP_BACKEND_URL={{ frontend_api_url }}
+      register: frontend_environment
+
+    - name: Check existing frontend production build
+      ansible.builtin.stat:
+        path: "{{ frontend_build_dir }}/index.html"
+      register: frontend_index
+
+    - name: Check frontend build completion marker
+      ansible.builtin.stat:
+        path: "{{ frontend_build_stamp }}"
+      register: frontend_marker
+
+    - name: Build React production application
+      ansible.builtin.command:
+        cmd: npm run build
+        chdir: "{{ frontend_dir }}"
+      environment:
+        REACT_APP_BACKEND_URL: "{{ frontend_api_url }}"
+        NODE_OPTIONS: "--max-old-space-size=2048"
+      become: false
+      register: frontend_build
+      when: >
+        frontend_dependencies.changed
+        or frontend_environment.changed
+        or not frontend_index.stat.exists
+        or not frontend_marker.stat.exists
+
+    - name: Record successful frontend build
+      ansible.builtin.file:
+        path: "{{ frontend_build_stamp }}"
+        state: touch
+        mode: "0644"
+      become: false
+      when: frontend_build.changed
+
+    - name: Verify production index file exists
+      ansible.builtin.stat:
+        path: "{{ frontend_build_dir }}/index.html"
+      register: production_index
+
+    - name: Assert React production build succeeded
+      ansible.builtin.assert:
+        that:
+          - production_index.stat.exists
+          - production_index.stat.size > 0
+
+    - name: Configure TravelMemory Nginx site
+      ansible.builtin.copy:
+        dest: /etc/nginx/sites-available/travelmemory
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          server {
+              listen 80 default_server;
+              listen [::]:80 default_server;
+
+              server_name _;
+
+              root {{ frontend_build_dir }};
+              index index.html;
+
+              client_max_body_size 6m;
+              server_tokens off;
+
+              location / {
+                  try_files $uri $uri/ /index.html;
+              }
+
+              location /static/ {
+                  try_files $uri =404;
+                  expires 7d;
+              }
+
+              location /api/ {
+                  proxy_pass http://127.0.0.1:{{ backend_port }}/;
+                  proxy_http_version 1.1;
+
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $remote_addr;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+
+                  proxy_connect_timeout 10s;
+                  proxy_send_timeout 60s;
+                  proxy_read_timeout 60s;
+              }
+          }
+      notify: Reload Nginx
+
+    - name: Disable default Nginx welcome site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Reload Nginx
+
+    - name: Enable TravelMemory Nginx site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/travelmemory
+        dest: /etc/nginx/sites-enabled/travelmemory
+        state: link
+      notify: Reload Nginx
+
+    - name: Validate Nginx configuration
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Ensure Nginx service is running
+      ansible.builtin.systemd:
+        name: nginx
+        enabled: true
+        state: started
+
+    - name: Apply pending Nginx configuration changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Verify React homepage through Nginx
+      ansible.builtin.uri:
+        url: http://127.0.0.1/
+        method: GET
+        return_content: true
+        status_code: 200
+      register: frontend_http
+
+    - name: Verify React client-side routing
+      ansible.builtin.uri:
+        url: http://127.0.0.1/addexperience
+        method: GET
+        return_content: true
+        status_code: 200
+      register: frontend_route
+
+    - name: Confirm React application is being served
+      ansible.builtin.assert:
+        that:
+          - "'id=\"root\"' in frontend_http.content"
+          - frontend_http.content == frontend_route.content
+
+    - name: Verify backend health through Nginx reverse proxy
+      ansible.builtin.uri:
+        url: http://127.0.0.1/api/health
+        method: GET
+        return_content: true
+        status_code: 200
+      register: proxied_health
+
+    - name: Assert backend and database are healthy
+      ansible.builtin.assert:
+        that:
+          - proxied_health.json.status == "ok"
+          - proxied_health.json.db == "connected"
+
+    - name: Verify Trip API through Nginx
+      ansible.builtin.uri:
+        url: http://127.0.0.1/api/trip
+        method: GET
+        status_code: 200
+      register: proxied_trip
+
+    - name: Display successful frontend verification
+      ansible.builtin.debug:
+        msg:
+          - "React production build successful"
+          - "Nginx configuration valid"
+          - "Frontend HTTP status: {{ frontend_http.status }}"
+          - "React client-side routing verified"
+          - "Backend API HTTP status: {{ proxied_health.status }}"
+          - "MongoDB connection: {{ proxied_health.json.db }}"
+          - "Trip API HTTP status: {{ proxied_trip.status }}"
+          - "Frontend deployment successful"
+
+  handlers:
+    - name: Reload Nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: reloaded

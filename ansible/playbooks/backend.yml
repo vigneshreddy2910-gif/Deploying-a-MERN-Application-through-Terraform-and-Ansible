@@ -1,0 +1,225 @@
+
+---
+- name: Deploy TravelMemory Express backend
+  hosts: web
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - "{{ lookup('env', 'HOME') }}/.config/travelmemory/mongodb.vault.yml"
+
+  vars:
+    app_repo: https://github.com/UnpredictablePrashant/TravelMemory.git
+    app_revision: dea21e3390cf6b957d4549de87c0e6ad4bdd7539
+    app_dir: /opt/travelmemory
+    backend_dir: /opt/travelmemory/backend
+    app_user: travelmemory
+    backend_port: 3001
+    backend_service: travelmemory-backend
+    mongo_database: travelmemory
+    mongo_app_user: travelmemory_user
+
+  tasks:
+    - name: Validate deployment variables
+      ansible.builtin.assert:
+        that:
+          - mongo_host is defined
+          - travelmemory_public_origin is defined
+          - mongo_app_password is defined
+      no_log: true
+
+    - name: Create application system group
+      ansible.builtin.group:
+        name: "{{ app_user }}"
+        system: true
+        state: present
+
+    - name: Create non-root application service user
+      ansible.builtin.user:
+        name: "{{ app_user }}"
+        group: "{{ app_user }}"
+        system: true
+        create_home: false
+        shell: /usr/sbin/nologin
+        state: present
+
+    - name: Create application deployment directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: "0755"
+
+    - name: Clone TravelMemory repository
+      ansible.builtin.git:
+        repo: "{{ app_repo }}"
+        dest: "{{ app_dir }}"
+        version: "{{ app_revision }}"
+        update: true
+      become: false
+      notify: Restart TravelMemory backend
+
+    - name: Verify backend lock file exists
+      ansible.builtin.stat:
+        path: "{{ backend_dir }}/package-lock.json"
+      register: backend_lockfile
+
+    - name: Assert backend dependency lock file is present
+      ansible.builtin.assert:
+        that:
+          - backend_lockfile.stat.exists
+
+    - name: Install locked backend production dependencies
+      ansible.builtin.command:
+        cmd: npm ci --omit=dev --no-audit --no-fund
+        chdir: "{{ backend_dir }}"
+        creates: "{{ backend_dir }}/node_modules/.installed-{{ app_revision }}"
+      become: false
+      register: backend_dependencies
+      notify: Restart TravelMemory backend
+
+    - name: Record successful dependency installation
+      ansible.builtin.file:
+        path: "{{ backend_dir }}/node_modules/.installed-{{ app_revision }}"
+        state: touch
+        mode: "0644"
+      become: false
+      when: backend_dependencies.changed
+
+    - name: Create secure environment directory
+      ansible.builtin.file:
+        path: /etc/travelmemory
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Create protected backend environment file
+      ansible.builtin.copy:
+        dest: /etc/travelmemory/backend.env
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          NODE_ENV=production
+          PORT={{ backend_port }}
+          MONGO_URI=mongodb://{{ mongo_app_user }}:{{ mongo_app_password | urlencode }}@{{ mongo_host }}:27017/{{ mongo_database }}?authSource={{ mongo_database }}
+          CORS_ORIGIN={{ travelmemory_public_origin }}
+          UPLOAD_DIR=/var/lib/travelmemory/uploads
+          MAX_UPLOAD_MB=5
+          TRUST_PROXY=1
+      no_log: true
+      diff: false
+      notify: Restart TravelMemory backend
+
+    - name: Create persistent image storage directory
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: "0750"
+      loop:
+        - /var/lib/travelmemory
+        - /var/lib/travelmemory/uploads
+
+    - name: Verify database port from web server
+      ansible.builtin.wait_for:
+        host: "{{ mongo_host }}"
+        port: 27017
+        timeout: 30
+
+    - name: Create backend systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/travelmemory-backend.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=TravelMemory Express Backend
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          User={{ app_user }}
+          Group={{ app_user }}
+          WorkingDirectory={{ backend_dir }}
+          EnvironmentFile=/etc/travelmemory/backend.env
+          ExecStart=/usr/bin/node {{ backend_dir }}/index.js
+          Restart=on-failure
+          RestartSec=5
+          TimeoutStopSec=20
+          NoNewPrivileges=true
+          PrivateTmp=true
+          ProtectSystem=strict
+          ProtectHome=true
+          StateDirectory=travelmemory
+          StateDirectoryMode=0750
+          UMask=0027
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart TravelMemory backend
+
+    - name: Enable and start backend service
+      ansible.builtin.systemd:
+        name: "{{ backend_service }}"
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Apply pending backend restarts
+      ansible.builtin.meta: flush_handlers
+
+    - name: Verify backend health and MongoDB connection
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ backend_port }}/health"
+        method: GET
+        return_content: true
+        status_code: 200
+      register: backend_health
+      until: >
+        (backend_health.status | default(0) == 200)
+        and
+        ((backend_health.json | default({})).get('db') == 'connected')
+        and
+        ((backend_health.json | default({})).get('status') == 'ok')
+      retries: 12
+      delay: 5
+
+    - name: Verify backend trip API
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ backend_port }}/trip"
+        method: GET
+        return_content: true
+        status_code: 200
+      register: trip_api
+
+    - name: Verify backend service is enabled
+      ansible.builtin.command:
+        cmd: systemctl is-enabled travelmemory-backend
+      register: backend_enabled
+      changed_when: false
+
+    - name: Display successful backend verification
+      ansible.builtin.debug:
+        msg:
+          - "TravelMemory repository deployed"
+          - "Git revision: {{ app_revision }}"
+          - "Backend production dependencies installed"
+          - "Backend service: {{ backend_service }}"
+          - "Automatic startup: {{ backend_enabled.stdout }}"
+          - "Health endpoint HTTP status: {{ backend_health.status }}"
+          - "Database connection: {{ backend_health.json.db }}"
+          - "Trip API HTTP status: {{ trip_api.status }}"
+          - "Backend deployment successful"
+
+  handlers:
+    - name: Restart TravelMemory backend
+      ansible.builtin.systemd:
+        name: "{{ backend_service }}"
+        daemon_reload: true
+        state: restarted

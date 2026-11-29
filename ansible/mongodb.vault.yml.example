@@ -1,0 +1,4 @@
+---
+mongo_admin_password: "REPLACE_WITH_STRONG_ADMIN_PASSWORD"
+mongo_app_password: "REPLACE_WITH_STRONG_APPLICATION_PASSWORD"
+
